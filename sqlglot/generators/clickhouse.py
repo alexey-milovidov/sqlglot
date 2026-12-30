@@ -18,7 +18,9 @@ from sqlglot.dialects.dialect import (
     sha256_sql,
     strposition_sql,
     var_map_sql,
+    week_unit_to_dow,
     weekstart_unit_to_str,
+    unit_to_str,
     unit_to_var,
     trim_sql,
     sha2_digest_sql,
@@ -28,7 +30,7 @@ from sqlglot.helper import is_int
 from sqlglot.optimizer.simplify import simplify_parens
 from collections import defaultdict
 
-DATETIME_DELTA = t.Union[exp.DateAdd, exp.DateDiff, exp.DateSub, exp.TimestampSub, exp.TimestampAdd]
+DATETIME_DELTA = t.Union[exp.DateAdd, exp.DateSub, exp.TimestampSub, exp.TimestampAdd]
 
 
 @unsupported_args(("expression", "ClickHouse's arraySort does not support a comparator."))
@@ -86,15 +88,56 @@ def _datetime_delta_sql(name: str) -> t.Callable[[generator.Generator, DATETIME_
         if not expression.unit:
             return rename_func(name)(self, expression)
 
-        return self.func(
-            name,
-            unit_to_var(expression),
-            expression.expression,
-            expression.this,
-            expression.args.get("zone"),
-        )
+        return self.func(name, unit_to_var(expression), expression.expression, expression.this)
 
     return _delta_sql
+
+
+def _date_diff_arg(arg: exp.Expr) -> exp.Expr:
+    # The default DateTime cast would discard fractional seconds in timestamp literals.
+    if (
+        type(arg) is exp.Cast
+        and arg.this.is_string
+        and arg.is_type(exp.DType.TIMESTAMP, exp.DType.TIMESTAMPNTZ, exp.DType.TIMESTAMPTZ)
+        and not arg.to.expressions
+        and not arg.args.get("format")
+    ):
+        arg = arg.this
+    return exp.TimeStrToTime(this=arg) if arg.is_string else arg
+
+
+def _date_diff_sql(
+    self: ClickHouseGenerator, expression: exp.DateDiff | exp.DatetimeDiff | exp.TimestampDiff
+) -> str:
+    start = _date_diff_arg(expression.expression)
+    end = _date_diff_arg(expression.this)
+    unit = unit_to_var(expression)
+    dow = week_unit_to_dow(unit)
+    if isinstance(expression, exp.TimestampDiff):
+        # BigQuery's DATE/DATETIME overload counts boundaries. Only that overload
+        # accepts units larger than a day, even when the operand types are unknown.
+        boundary = expression.args.get("boundary_for_date") and (
+            dow
+            or expression.text("unit") in ("MONTH", "QUARTER", "YEAR", "ISOYEAR")
+            or all(
+                arg.is_type(exp.DType.DATE, exp.DType.DATETIME, exp.DType.TIMESTAMP)
+                for arg in (expression.expression, expression.this)
+            )
+        )
+        if not boundary:
+            # age counts complete units, whereas dateDiff counts boundaries crossed.
+            return self.func("age", unit_to_str(expression), start, end)
+
+    if dow:
+        unit = exp.var("WEEK")
+        if dow != 1:
+            # Align the requested first day of the week with ClickHouse's Monday.
+            shift = exp.Interval(this=exp.Literal.number(8 - dow), unit=exp.var("DAY"))
+            start, end = start + shift, end + shift
+    elif isinstance(unit, exp.Var) and unit.name == "ISOYEAR":
+        return self.sql(exp.paren(exp.YearOfWeekIso(this=end) - exp.YearOfWeekIso(this=start)))
+
+    return self.func("DATE_DIFF", unit, start, end, expression.args.get("zone"))
 
 
 def _timestrtotime_sql(self: ClickHouseGenerator, expression: exp.TimeStrToTime):
@@ -335,7 +378,8 @@ class ClickHouseGenerator(generator.Generator):
         exp.CurrentDate: lambda self, e: self.func("CURRENT_DATE"),
         exp.CurrentVersion: rename_func("VERSION"),
         exp.DateAdd: _datetime_delta_sql("DATE_ADD"),
-        exp.DateDiff: _datetime_delta_sql("DATE_DIFF"),
+        exp.DateDiff: _date_diff_sql,
+        exp.DatetimeDiff: _date_diff_sql,
         exp.DateStrToDate: rename_func("toDate"),
         exp.DateSub: _datetime_delta_sql("DATE_SUB"),
         exp.DayOfMonth: rename_func("toDayOfMonth"),
@@ -383,6 +427,7 @@ class ClickHouseGenerator(generator.Generator):
         ),
         exp.TimeStrToTime: _timestrtotime_sql,
         exp.TimestampAdd: _datetime_delta_sql("TIMESTAMP_ADD"),
+        exp.TimestampDiff: _date_diff_sql,
         exp.TimestampSub: _datetime_delta_sql("TIMESTAMP_SUB"),
         exp.Typeof: rename_func("toTypeName"),
         exp.VarMap: _map_sql,

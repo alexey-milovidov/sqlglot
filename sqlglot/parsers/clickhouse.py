@@ -68,6 +68,15 @@ def _build_date_diff(args: list) -> exp.DateDiff:
     return diff
 
 
+def _build_age(args: list) -> exp.TimestampDiff | exp.Anonymous:
+    # TimestampDiff has no time zone argument. Unlike dateDiff, age requires a string unit.
+    if len(args) == 3 and args[0].is_string:
+        if unit := DATE_DIFF_UNIT_MAPPING.get(args[0].name.upper()):
+            return exp.TimestampDiff(this=args[2], expression=args[1], unit=exp.var(unit))
+
+    return exp.Anonymous(this="age", expressions=args)
+
+
 def _build_str_to_date(args: list) -> exp.Cast | exp.Anonymous:
     if len(args) == 3:
         return exp.Anonymous(this="STR_TO_DATE", expressions=args)
@@ -330,6 +339,7 @@ class ClickHouseParser(parser.Parser):
             for regexp_extract in ("REGEXPEXTRACT", "REGEXP_EXTRACT", "REGEXP_SUBSTR")
         },
         **{f"TOSTARTOF{unit}": _build_timestamp_trunc(unit=unit) for unit in TIMESTAMP_TRUNC_UNITS},
+        "AGE": _build_age,
         "ANY": exp.AnyValue.from_arg_list,
         "ARRAYCOMPACT": exp.ArrayCompact.from_arg_list,
         "ARRAYCONCAT": exp.ArrayConcat.from_arg_list,
@@ -382,6 +392,11 @@ class ClickHouseParser(parser.Parser):
         "PARSEDATETIME": _build_datetime_format(exp.ParseDatetime),
         "RANDCANONICAL": exp.Rand.from_arg_list,
         "STR_TO_DATE": _build_str_to_date,
+        "TIMEDIFF": lambda args: (
+            _build_date_diff([exp.var("SECOND"), *args])
+            if len(args) == 2
+            else exp.Anonymous(this="timeDiff", expressions=args)
+        ),
         "TIMESTAMP_SUB": build_date_delta(exp.TimestampSub, default_unit=None),
         "TIMESTAMPSUB": build_date_delta(exp.TimestampSub, default_unit=None),
         "TIMESTAMP_ADD": build_date_delta(exp.TimestampAdd, default_unit=None),

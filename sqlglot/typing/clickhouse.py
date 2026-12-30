@@ -73,6 +73,8 @@ EXPRESSION_METADATA = {
     exp.Literal: {"annotator": _annotate_numeric_literal},
     exp.Neg: {"annotator": _annotate_neg},
     exp.Subquery: {"annotator": _annotate_subquery},
+    exp.DateDiff: {"returns": exp.DType.BIGINT},
+    exp.TimestampDiff: {"returns": exp.DType.BIGINT},
     **{
         expr_type: {"returns": exp.DType.UBIGINT}
         for expr_type in {

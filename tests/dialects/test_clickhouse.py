@@ -2147,6 +2147,99 @@ LIFETIME(MIN 0 MAX 0)""",
                 f"SELECT DATE_DIFF({column}, {dates}) FROM (SELECT 'day' AS m, 'day' AS us, 'day' AS u) AS t"
             )
 
+    def test_date_diff_generation(self):
+        self.validate_all(
+            "SELECT DATE_DIFF(DAY, a, b) FROM t",
+            read={"mysql": "SELECT DATEDIFF(b, a) FROM t"},
+        )
+        self.validate_all(
+            "SELECT DATE_DIFF(DAY, CAST(a AS Nullable(DATE)), CAST(b AS Nullable(DATE))) FROM t",
+            read={"spark": "SELECT DATEDIFF(b, a) FROM t", "hive": "SELECT DATEDIFF(b, a) FROM t"},
+        )
+        self.validate_all(
+            "SELECT DATE_DIFF(DAY, CAST('2024-01-01' AS DateTime64(6)), CAST('2024-01-03' AS DateTime64(6)))",
+            read={"mysql": "SELECT DATEDIFF('2024-01-03', '2024-01-01')"},
+        )
+        self.validate_all(
+            "SELECT DATE_DIFF(HOUR, a, b) FROM t",
+            read={"bigquery": "SELECT DATETIME_DIFF(b, a, HOUR) FROM t"},
+        )
+        self.validate_all(
+            "SELECT age('HOUR', a, b) FROM t",
+            read={
+                "bigquery": "SELECT TIMESTAMP_DIFF(b, a, HOUR) FROM t",
+                "mysql": "SELECT TIMESTAMPDIFF(HOUR, a, b) FROM t",
+            },
+            write={"duckdb": "SELECT DATE_SUB('HOUR', a, b) FROM t"},
+        )
+        self.validate_all(
+            "SELECT DATE_DIFF(MONTH, a, b) FROM t",
+            read={"bigquery": "SELECT TIMESTAMP_DIFF(b, a, MONTH) FROM t"},
+        )
+        start, end = "'2024-01-01 00:00:00.999'", "'2024-01-01 00:00:00.500'"
+        args = f"CAST({start} AS DateTime64(6)), CAST({end} AS DateTime64(6))"
+        self.validate_all(
+            f"SELECT age('MILLISECOND', {args})",
+            read={
+                "bigquery": f"SELECT TIMESTAMP_DIFF(TIMESTAMP {end}, TIMESTAMP {start}, MILLISECOND)"
+            },
+        )
+        self.validate_all(
+            f"SELECT DATE_DIFF(MILLISECOND, {args})",
+            read={"duckdb": f"SELECT DATE_DIFF('millisecond', TIMESTAMP {start}, TIMESTAMP {end})"},
+        )
+
+        for dtype, expected in (
+            ("DATE", "DATE_DIFF(DAY, t.a, t.b)"),
+            ("DATETIME", "DATE_DIFF(DAY, t.a, t.b)"),
+            ("TIMESTAMP", "age('DAY', t.a, t.b)"),
+        ):
+            with self.subTest(dtype=dtype):
+                expr = annotate_types(
+                    parse_one("SELECT TIMESTAMP_DIFF(t.b, t.a, DAY) FROM t", read="bigquery"),
+                    dialect="bigquery",
+                    schema={"t": {"a": dtype, "b": dtype}},
+                )
+                self.assertEqual(expr.sql("clickhouse"), f"SELECT {expected} FROM t")
+
+    def test_date_diff_week_boundaries(self):
+        for unit, expected in (
+            ("WEEK", "DATE_DIFF(WEEK, a + INTERVAL 1 DAY, b + INTERVAL 1 DAY)"),
+            ("WEEK(TUESDAY)", "DATE_DIFF(WEEK, a + INTERVAL 6 DAY, b + INTERVAL 6 DAY)"),
+            ("WEEK(MONDAY)", "DATE_DIFF(WEEK, a, b)"),
+            ("ISOWEEK", "DATE_DIFF(WEEK, a, b)"),
+            ("ISOYEAR", "(toISOYear(b) - toISOYear(a))"),
+        ):
+            with self.subTest(unit=unit):
+                expr = parse_one(f"SELECT DATE_DIFF(b, a, {unit}) FROM t", read="bigquery")
+                self.assertEqual(
+                    expr.sql("clickhouse", unsupported_level=ErrorLevel.RAISE),
+                    f"SELECT {expected} FROM t",
+                )
+
+    def test_date_diff_parsing(self):
+        self.validate_all(
+            "SELECT timeDiff(a, b) FROM t",
+            write={
+                "clickhouse": "SELECT DATE_DIFF(SECOND, a, b) FROM t",
+                "duckdb": "SELECT DATE_DIFF('SECOND', a, b) FROM t",
+            },
+        )
+        self.validate_all(
+            "SELECT age('m', a, b) FROM t",
+            write={
+                "clickhouse": "SELECT age('MONTH', a, b) FROM t",
+                "mysql": "SELECT TIMESTAMPDIFF(MONTH, a, b) FROM t",
+            },
+        )
+        self.validate_identity("SELECT age('day', a, b, 'UTC') FROM t")
+        self.validate_identity("SELECT age(CONCAT('ho', 'ur'), a, b) FROM t")
+
+        for call in ("dateDiff('ms', a, b)", "timeDiff(a, b)", "age('ms', a, b)"):
+            with self.subTest(call=call):
+                diff = annotate_types(self.parse_one(call), dialect=self.dialect)
+                self.assertTrue(diff.is_type(exp.DType.BIGINT))
+
     def test_convert(self):
         self.assertEqual(
             convert(date(2020, 1, 1)).sql(dialect=self.dialect), "toDate('2020-01-01')"
